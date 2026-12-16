@@ -1534,9 +1534,20 @@ func testBillingConsolidationAndPDB(ctx context.Context, mgtClient, guestClient 
 		waitForAutoNodeStatusVCPUs(t, ctx, mgtClient, hostedCluster, 0)
 		waitForAutoNodeStatusVCPUsStable(t, ctx, mgtClient, hostedCluster, 0, 30*time.Second)
 
-		baseline, found := getVCPUsMetric(t, ctx, mgtClient, hostedCluster)
-		g.Expect(found).To(BeTrue(), "billing metric should exist before Karpenter nodes are provisioned")
-		t.Logf("Baseline billing metric vCPUs from native NodePools: %d", baseline)
+		// The billing metric can only count vCPUs from native AWS NodePools:
+		// https://github.com/openshift/hypershift/blob/a80680fee00ebbcfc37409ce50b35359476144a9/hypershift-operator/controllers/nodepool/metrics/metrics.go#L288-L292
+		// ARO HCP does not use this metric for billing. Microsoft attributes
+		// Karpenter and CAPZ VM usage to the cluster when both are in the same
+		// subscription and managed resource group.
+		checkBillingMetric := hostedCluster.Spec.Platform.Type == hyperv1.AWSPlatform
+		var baseline int32
+		if checkBillingMetric {
+			var found bool
+			baseline, found = getVCPUsMetric(t, ctx, mgtClient, hostedCluster)
+			g.Expect(found).To(BeTrue(), "billing metric should exist before Karpenter nodes are provisioned")
+			g.Expect(baseline).To(BeNumerically(">=", 0), "billing metric should report a valid vCPU count")
+			t.Logf("Baseline billing metric vCPUs from native NodePools: %d", baseline)
+		}
 
 		karpenterNodePool := baseNodePool("on-demand", "default")
 		workLoads := testWorkload("web-app", 2, map[string]string{
@@ -1552,15 +1563,16 @@ func testBillingConsolidationAndPDB(ctx context.Context, mgtClient, guestClient 
 		t.Logf("Created workloads with 2 replicas")
 
 		_ = e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, 2, nodeLabels)
-		t.Logf("Both nodes ready, validating billing vCPUs")
+		t.Logf("Both nodes ready, validating AutoNode vCPUs")
 
 		// t3.xlarge (AWS) and Standard_D4s_v5 (Azure) both have 4 vCPUs.
-		// Two nodes add 8 Karpenter vCPUs on top of the baseline.
 		vCPUsPerNode := karpenterNodePoolVCPUs(hostedCluster.Spec.Platform.Type)
 		expectedVCPUs := 2 * vCPUsPerNode
 		waitForAutoNodeStatusVCPUs(t, ctx, mgtClient, hostedCluster, expectedVCPUs)
 		waitForAutoNodeStatusVCPUsStable(t, ctx, mgtClient, hostedCluster, expectedVCPUs, 30*time.Second)
-		waitForBillingMetricVCPUs(t, ctx, mgtClient, hostedCluster, baseline+expectedVCPUs)
+		if checkBillingMetric {
+			waitForBillingMetricVCPUs(t, ctx, mgtClient, hostedCluster, baseline+expectedVCPUs)
+		}
 
 		t.Logf("Scaling workload to 1 replica to verify deprovisioning and consolidation")
 		err := e2eutil.UpdateObject(t, ctx, guestClient, workLoads, func(obj *appsv1.Deployment) {
@@ -1571,10 +1583,11 @@ func testBillingConsolidationAndPDB(ctx context.Context, mgtClient, guestClient 
 		_ = e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, 1, nodeLabels)
 		t.Logf("Karpenter consolidated the extra node")
 
-		// One t3.xlarge or Standard_D4s_v5 adds 4 Karpenter vCPUs on top of the baseline.
 		waitForAutoNodeStatusVCPUs(t, ctx, mgtClient, hostedCluster, vCPUsPerNode)
 		waitForAutoNodeStatusVCPUsStable(t, ctx, mgtClient, hostedCluster, vCPUsPerNode, 30*time.Second)
-		waitForBillingMetricVCPUs(t, ctx, mgtClient, hostedCluster, baseline+vCPUsPerNode)
+		if checkBillingMetric {
+			waitForBillingMetricVCPUs(t, ctx, mgtClient, hostedCluster, baseline+vCPUsPerNode)
+		}
 
 		// Create a blocking PDB and leave everything dangling so cluster teardown
 		// must force-terminate nodes despite a blocking PDB.
