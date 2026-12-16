@@ -12,7 +12,9 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/pkg/manifests"
 	npmetrics "github.com/openshift/hypershift/pkg/metrics/nodepool"
+	npconstants "github.com/openshift/hypershift/pkg/nodepool"
 	"github.com/openshift/hypershift/support/api"
 
 	ec2v2 "github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -20,11 +22,13 @@ import (
 	"github.com/aws/smithy-go"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/clock"
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 
+	capiazure "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1223,6 +1227,76 @@ func TestReportVCpusWithKarpenterAutoNode(t *testing.T) {
 
 			if diff := cmp.Diff(vCpusComputationErrorMetricValue, expectedVCpusComputationErrorMetricValue, ignoreUnexportedDto); diff != "" {
 				t.Errorf("vCpus error metric differs from expected: %s", diff)
+			}
+		})
+	}
+}
+
+func TestNodePoolsMetricsCollector_retrieveAzureVCpusPerNode(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		capacity    corev1.ResourceList
+		wantTotal   float64
+		wantFailure error
+	}{
+		{
+			name:      "When the Azure machine template has CPU capacity, it should add native vCPUs to AutoNode vCPUs",
+			capacity:  corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+			wantTotal: 16, // 8 AutoNode + 2*4 native
+		},
+		{
+			name:        "When the Azure machine template lacks CPU capacity, it should report an error for the cluster total",
+			wantTotal:   -1,
+			wantFailure: errAzureCPUCapacityUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			hc := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "azure"},
+				Spec: hyperv1.HostedClusterSpec{
+					ClusterID: "id",
+					Platform:  hyperv1.PlatformSpec{Type: hyperv1.AzurePlatform},
+				},
+				Status: hyperv1.HostedClusterStatus{AutoNode: hyperv1.AutoNodeStatus{VCPUs: ptr.To[int32](8)}},
+			}
+			template := &capiazure.AzureMachineTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: manifests.HostedControlPlaneNamespace(hc.Namespace, hc.Name),
+					Name:      "workers-template",
+				},
+				Status: capiazure.AzureMachineTemplateStatus{Capacity: tc.capacity},
+			}
+			np := &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   hc.Namespace,
+					Name:        "workers",
+					Annotations: map[string]string{npconstants.PlatformMachineTemplateAnnotation: template.Name},
+				},
+				Spec: hyperv1.NodePoolSpec{
+					ClusterName: hc.Name,
+					Platform: hyperv1.NodePoolPlatform{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzureNodePoolPlatform{VMSize: "Standard_D4s_v5"},
+					},
+				},
+				Status: hyperv1.NodePoolStatus{Replicas: 2},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hc, np, template).Build()
+			registry := prometheus.NewPedanticRegistry()
+			registry.MustRegister(createNodePoolsMetricsCollector(t.Context(), fakeClient, nil, clock.RealClock{}))
+
+			families, err := registry.Gather()
+			g.Expect(err).NotTo(HaveOccurred())
+			counts := findMetricFamily(families, npmetrics.VCpusCountByHClusterMetricName).GetMetric()
+			g.Expect(counts).To(HaveLen(1))
+			g.Expect(counts[0].GetGauge().GetValue()).To(Equal(tc.wantTotal))
+			failures := findMetricFamily(families, npmetrics.VCpusComputationErrorByHClusterMetricName).GetMetric()
+			if tc.wantFailure != nil {
+				g.Expect(failures).To(HaveLen(1))
+				g.Expect(failures[0].GetLabel()).To(ContainElement(&dto.LabelPair{Name: ptr.To("reason"), Value: ptr.To(tc.wantFailure.Error())}))
+			} else {
+				g.Expect(failures).To(BeEmpty())
 			}
 		})
 	}

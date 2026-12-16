@@ -91,7 +91,7 @@ const (
 	// possible values are 'required' (i.e. IMDSv2) or 'optional' which is the default.
 	ec2InstanceMetadataHTTPTokensAnnotation = "hypershift.openshift.io/ec2-instance-metadata-http-tokens"
 
-	nodePoolAnnotationPlatformMachineTemplate = "hypershift.openshift.io/nodePoolPlatformMachineTemplate"
+	nodePoolAnnotationPlatformMachineTemplate = npconstants.PlatformMachineTemplateAnnotation
 	nodePoolAnnotationTaints                  = "hypershift.openshift.io/nodePoolTaints"
 	// nodePoolAnnotationCanonicalDataPlaneImages gates the use of canonical
 	// (pre-override) image references for data plane static pods. Set automatically

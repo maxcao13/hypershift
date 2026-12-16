@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/pkg/manifests"
 	npmetrics "github.com/openshift/hypershift/pkg/metrics/nodepool"
+	npconstants "github.com/openshift/hypershift/pkg/nodepool"
 	"github.com/openshift/hypershift/support/awsapi"
 	"github.com/openshift/hypershift/support/conditions"
 
@@ -22,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 
+	capiazure "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -217,6 +220,8 @@ var (
 	errRosaCPUsInstanceTypesConfigNotFound = errors.New("ROSA CPUs instance types ConfigMap not found")
 	errUnsupportedPlatform                 = errors.New("unsupported platform")
 	errMissingAWSPlatformSpec              = errors.New("spec.platform.aws missing in node pool")
+	errAzureTemplateUnavailable            = errors.New("Azure machine template unavailable")
+	errAzureCPUCapacityUnavailable         = errors.New("Azure machine template CPU capacity unavailable")
 )
 
 const (
@@ -286,8 +291,12 @@ func extractCPUFromInstanceTypeNameViaConfigMap(ctx context.Context, instanceTyp
 }
 
 func (c *nodePoolsMetricsCollector) retrieveVCpusDetailsPerNode(ctx context.Context, nodePool *hyperv1.NodePool) (int32, error) {
-	if nodePool.Spec.Platform.Type != hyperv1.AWSPlatform {
-		// vCPU counting only supported for AWS platform
+	switch nodePool.Spec.Platform.Type {
+	case hyperv1.AzurePlatform:
+		return c.retrieveAzureVCpusPerNode(ctx, nodePool)
+	case hyperv1.AWSPlatform:
+		// Resolve the instance type through EC2 or the ConfigMap fallback below.
+	default:
 		return -1, errUnsupportedPlatform
 	}
 
@@ -342,6 +351,33 @@ func calculateVCpus(replicas, vCpusPerNode int32, lookupErr error) int32 {
 		return -1
 	}
 	return replicas * vCpusPerNode
+}
+
+func (c *nodePoolsMetricsCollector) retrieveAzureVCpusPerNode(ctx context.Context, nodePool *hyperv1.NodePool) (int32, error) {
+	templateName := nodePool.Annotations[npconstants.PlatformMachineTemplateAnnotation]
+	if templateName == "" {
+		return -1, errAzureTemplateUnavailable
+	}
+	key := types.NamespacedName{
+		Namespace: manifests.HostedControlPlaneNamespace(nodePool.Namespace, nodePool.Spec.ClusterName),
+		Name:      templateName,
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, c.cacheReadTimeout)
+	defer cancel()
+	template := &capiazure.AzureMachineTemplate{}
+	if err := c.Get(ctx, key, template); err != nil {
+		ctrllog.Log.Error(err, "cannot get Azure machine template for vCPU count", "template", key)
+		return -1, errAzureTemplateUnavailable
+	}
+
+	// CAPZ sets CPU capacity from the VM SKU.
+	cpu := template.Status.Capacity[corev1.ResourceCPU]
+	vCPUs, exact := cpu.AsInt64()
+	if !exact || vCPUs <= 0 || vCPUs > math.MaxInt32 {
+		return -1, errAzureCPUCapacityUnavailable
+	}
+	return int32(vCPUs), nil
 }
 
 func (c *nodePoolsMetricsCollector) Collect(ch chan<- prometheus.Metric) {
